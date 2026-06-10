@@ -27,7 +27,12 @@ import {
 } from "./AgentProvider.js";
 import { Sandbox } from "./SandboxFactory.js";
 import type { DockerError, SandboxError } from "./errors.js";
-import { AgentError, AgentIdleTimeoutError } from "./errors.js";
+import {
+  AgentError,
+  AgentIdleTimeoutError,
+  CopyError,
+  ExecError,
+} from "./errors.js";
 import { SandboxFactory } from "./SandboxFactory.js";
 import { encodeProjectPath } from "./SessionStore.js";
 import { defaultSessionPathsLayer, sessionPathsLayer } from "./SessionPaths.js";
@@ -1594,36 +1599,34 @@ describe("Orchestrator error handling", () => {
     await commitFile(hostDir, "hello.txt", "hello", "initial commit");
 
     const opencodeProvider = opencodeFactory("test-model");
-    const stdoutContent = "Setting up environment...\nLoading model...\nError: API key is invalid\nPlease check your credentials";
+    const stdoutContent =
+      "Setting up environment...\nLoading model...\nError: API key is invalid\nPlease check your credentials";
 
-    const { factoryLayer } = makeTestSandboxFactory(
-      hostDir,
-      (dir) => {
-        const fsLayer = makeLocalSandboxLayer(dir);
-        return Layer.succeed(Sandbox, {
-          exec: (command, options) => {
-            if (command.startsWith("opencode ")) {
-              return Effect.succeed({
-                stdout: stdoutContent,
-                stderr: "",
-                exitCode: 1,
-              });
-            }
-            return Effect.flatMap(Sandbox, (real) =>
-              real.exec(command, options),
-            ).pipe(Effect.provide(fsLayer));
-          },
-          copyIn: (hostPath, sandboxPath) =>
-            Effect.flatMap(Sandbox, (real) =>
-              real.copyIn(hostPath, sandboxPath),
-            ).pipe(Effect.provide(fsLayer)),
-          copyFileOut: (sandboxPath, hostPath) =>
-            Effect.flatMap(Sandbox, (real) =>
-              real.copyFileOut(sandboxPath, hostPath),
-            ).pipe(Effect.provide(fsLayer)),
-        });
-      },
-    );
+    const { factoryLayer } = makeTestSandboxFactory(hostDir, (dir) => {
+      const fsLayer = makeLocalSandboxLayer(dir);
+      return Layer.succeed(Sandbox, {
+        exec: (command, options) => {
+          if (command.startsWith("opencode ")) {
+            return Effect.succeed({
+              stdout: stdoutContent,
+              stderr: "",
+              exitCode: 1,
+            });
+          }
+          return Effect.flatMap(Sandbox, (real) =>
+            real.exec(command, options),
+          ).pipe(Effect.provide(fsLayer));
+        },
+        copyIn: (hostPath, sandboxPath) =>
+          Effect.flatMap(Sandbox, (real) =>
+            real.copyIn(hostPath, sandboxPath),
+          ).pipe(Effect.provide(fsLayer)),
+        copyFileOut: (sandboxPath, hostPath) =>
+          Effect.flatMap(Sandbox, (real) =>
+            real.copyFileOut(sandboxPath, hostPath),
+          ).pipe(Effect.provide(fsLayer)),
+      });
+    });
 
     const exit = await Effect.runPromiseExit(
       orchestrate({
@@ -1657,35 +1660,32 @@ describe("Orchestrator error handling", () => {
       result: "Rate limit exceeded, please retry later",
     });
 
-    const { factoryLayer } = makeTestSandboxFactory(
-      hostDir,
-      (dir) => {
-        const fsLayer = makeLocalSandboxLayer(dir);
-        return Layer.succeed(Sandbox, {
-          exec: (command, options) => {
-            if (command.startsWith("claude ") && options?.onLine) {
-              options.onLine(errorLine);
-              return Effect.succeed({
-                stdout: errorLine,
-                stderr: "",
-                exitCode: 1,
-              });
-            }
-            return Effect.flatMap(Sandbox, (real) =>
-              real.exec(command, options),
-            ).pipe(Effect.provide(fsLayer));
-          },
-          copyIn: (hostPath, sandboxPath) =>
-            Effect.flatMap(Sandbox, (real) =>
-              real.copyIn(hostPath, sandboxPath),
-            ).pipe(Effect.provide(fsLayer)),
-          copyFileOut: (sandboxPath, hostPath) =>
-            Effect.flatMap(Sandbox, (real) =>
-              real.copyFileOut(sandboxPath, hostPath),
-            ).pipe(Effect.provide(fsLayer)),
-        });
-      },
-    );
+    const { factoryLayer } = makeTestSandboxFactory(hostDir, (dir) => {
+      const fsLayer = makeLocalSandboxLayer(dir);
+      return Layer.succeed(Sandbox, {
+        exec: (command, options) => {
+          if (command.startsWith("claude ") && options?.onLine) {
+            options.onLine(errorLine);
+            return Effect.succeed({
+              stdout: errorLine,
+              stderr: "",
+              exitCode: 1,
+            });
+          }
+          return Effect.flatMap(Sandbox, (real) =>
+            real.exec(command, options),
+          ).pipe(Effect.provide(fsLayer));
+        },
+        copyIn: (hostPath, sandboxPath) =>
+          Effect.flatMap(Sandbox, (real) =>
+            real.copyIn(hostPath, sandboxPath),
+          ).pipe(Effect.provide(fsLayer)),
+        copyFileOut: (sandboxPath, hostPath) =>
+          Effect.flatMap(Sandbox, (real) =>
+            real.copyFileOut(sandboxPath, hostPath),
+          ).pipe(Effect.provide(fsLayer)),
+      });
+    });
 
     const exit = await Effect.runPromiseExit(
       orchestrate({
@@ -1702,7 +1702,9 @@ describe("Orchestrator error handling", () => {
       expect(err).toBeInstanceOf(AgentError);
       if (err instanceof AgentError) {
         expect(err.message).toContain("claude-code exited with code 1:");
-        expect(err.message).toContain("Rate limit exceeded, please retry later");
+        expect(err.message).toContain(
+          "Rate limit exceeded, please retry later",
+        );
       }
     }
   });
@@ -1715,34 +1717,31 @@ describe("Orchestrator error handling", () => {
 
     const opencodeProvider = opencodeFactory("test-model");
 
-    const { factoryLayer } = makeTestSandboxFactory(
-      hostDir,
-      (dir) => {
-        const fsLayer = makeLocalSandboxLayer(dir);
-        return Layer.succeed(Sandbox, {
-          exec: (command, options) => {
-            if (command.startsWith("opencode ")) {
-              return Effect.succeed({
-                stdout: "some stdout output",
-                stderr: "fatal error from stderr",
-                exitCode: 1,
-              });
-            }
-            return Effect.flatMap(Sandbox, (real) =>
-              real.exec(command, options),
-            ).pipe(Effect.provide(fsLayer));
-          },
-          copyIn: (hostPath, sandboxPath) =>
-            Effect.flatMap(Sandbox, (real) =>
-              real.copyIn(hostPath, sandboxPath),
-            ).pipe(Effect.provide(fsLayer)),
-          copyFileOut: (sandboxPath, hostPath) =>
-            Effect.flatMap(Sandbox, (real) =>
-              real.copyFileOut(sandboxPath, hostPath),
-            ).pipe(Effect.provide(fsLayer)),
-        });
-      },
-    );
+    const { factoryLayer } = makeTestSandboxFactory(hostDir, (dir) => {
+      const fsLayer = makeLocalSandboxLayer(dir);
+      return Layer.succeed(Sandbox, {
+        exec: (command, options) => {
+          if (command.startsWith("opencode ")) {
+            return Effect.succeed({
+              stdout: "some stdout output",
+              stderr: "fatal error from stderr",
+              exitCode: 1,
+            });
+          }
+          return Effect.flatMap(Sandbox, (real) =>
+            real.exec(command, options),
+          ).pipe(Effect.provide(fsLayer));
+        },
+        copyIn: (hostPath, sandboxPath) =>
+          Effect.flatMap(Sandbox, (real) =>
+            real.copyIn(hostPath, sandboxPath),
+          ).pipe(Effect.provide(fsLayer)),
+        copyFileOut: (sandboxPath, hostPath) =>
+          Effect.flatMap(Sandbox, (real) =>
+            real.copyFileOut(sandboxPath, hostPath),
+          ).pipe(Effect.provide(fsLayer)),
+      });
+    });
 
     const exit = await Effect.runPromiseExit(
       orchestrate({
@@ -3557,6 +3556,197 @@ describe("Session capture integration", () => {
     const capturedLines = capturedContent.split("\n");
     const entry = JSON.parse(capturedLines[0]!) as { cwd: string };
     expect(entry.cwd).toBe(hostDir);
+  });
+
+  it("carries forward the captured sessionId across iterations when the provider supports sessions", async () => {
+    const hostDir = await mkdtemp(join(tmpdir(), "orch-carry-host-"));
+    const hostProjectsDir = await mkdtemp(
+      join(tmpdir(), "orch-carry-projects-"),
+    );
+    const sandboxProjectsDir = await mkdtemp(
+      join(tmpdir(), "orch-carry-sb-projects-"),
+    );
+
+    await initRepo(hostDir);
+    await commitFile(hostDir, "hello.txt", "hello", "initial commit");
+
+    const sessionIds = ["carry-session-1", "carry-session-2"] as const;
+    const seenResumeFlags: Array<string | undefined> = [];
+    const seenTransferredSessionCwds: string[] = [];
+
+    const sandboxBaseDir = join(tmpdir(), `orch-carry-${randomUUID()}`);
+    let branchCounter = 0;
+
+    const factoryLayer = Layer.succeed(SandboxFactory, {
+      withSandbox: <A, E, R>(
+        makeEffect: (
+          info: import("./SandboxFactory.js").SandboxInfo,
+        ) => Effect.Effect<A, E, R | Sandbox>,
+      ): Effect.Effect<
+        import("./SandboxFactory.js").WithSandboxResult<A>,
+        E | DockerError,
+        Exclude<R, Sandbox>
+      > =>
+        Effect.acquireUseRelease(
+          Effect.promise(async () => {
+            await rm(sandboxBaseDir, { recursive: true, force: true });
+            const branchName = `sandcastle/test-${++branchCounter}`;
+            await execAsync(
+              `git worktree add -b "${branchName}" "${sandboxBaseDir}" HEAD`,
+              { cwd: hostDir },
+            );
+            return branchName;
+          }),
+          () => {
+            const handle: BindMountSandboxHandle = {
+              worktreePath: sandboxBaseDir,
+              exec: async (command, options) => {
+                if (command.startsWith("mkdir -p ")) {
+                  const dir = JSON.parse(command.slice("mkdir -p ".length));
+                  await mkdir(dir, { recursive: true });
+                  return { stdout: "", stderr: "", exitCode: 0 };
+                }
+
+                if (command.startsWith("claude ") && options?.onLine) {
+                  const iterationIndex = seenResumeFlags.length;
+                  const expectedSessionId = sessionIds[iterationIndex]!;
+                  const resumeMatch = command.match(/--resume '([^']+)'/);
+                  const resumedSessionId = resumeMatch?.[1];
+                  seenResumeFlags.push(resumedSessionId);
+
+                  const cwd = options.cwd ?? sandboxBaseDir;
+                  const encoded = encodeProjectPath(cwd);
+
+                  if (iterationIndex > 0) {
+                    const transferredPath = join(
+                      sandboxProjectsDir,
+                      encoded,
+                      `${resumedSessionId}.jsonl`,
+                    );
+                    const transferred = await readFile(
+                      transferredPath,
+                      "utf-8",
+                    );
+                    const entry = JSON.parse(transferred.split("\n")[0]!) as {
+                      cwd: string;
+                    };
+                    seenTransferredSessionCwds.push(entry.cwd);
+                  }
+
+                  const sandboxSessionPath = join(
+                    sandboxProjectsDir,
+                    encoded,
+                    `${expectedSessionId}.jsonl`,
+                  );
+                  await mkdir(join(sandboxSessionPath, ".."), {
+                    recursive: true,
+                  });
+                  await writeFile(
+                    sandboxSessionPath,
+                    [
+                      JSON.stringify({ type: "system", cwd }),
+                      JSON.stringify({
+                        type: "message",
+                        cwd,
+                        text: expectedSessionId,
+                      }),
+                    ].join("\n"),
+                  );
+
+                  const streamOutput = toStreamJson(
+                    `done ${iterationIndex + 1}`,
+                    expectedSessionId,
+                  );
+                  for (const line of streamOutput.split("\n")) {
+                    options.onLine(line);
+                  }
+                  return { stdout: streamOutput, stderr: "", exitCode: 0 };
+                }
+
+                return { stdout: "", stderr: "", exitCode: 0 };
+              },
+              copyFileIn: async (hostPath, sandboxPath) => {
+                await mkdir(join(sandboxPath, ".."), { recursive: true });
+                await copyFile(hostPath, sandboxPath);
+              },
+              copyFileOut: async (sandboxPath, hostPath) => {
+                await mkdir(join(hostPath, ".."), { recursive: true });
+                await copyFile(sandboxPath, hostPath);
+              },
+              close: async () => {},
+            };
+
+            const sandboxLayer = Layer.succeed(Sandbox, {
+              exec: (command, options) =>
+                Effect.tryPromise({
+                  try: () => handle.exec(command, options),
+                  catch: (error) =>
+                    new ExecError({
+                      command,
+                      message:
+                        error instanceof Error ? error.message : String(error),
+                    }),
+                }),
+              copyIn: () => Effect.void,
+              copyFileOut: (sandboxPath, hostPath) =>
+                Effect.tryPromise({
+                  try: () => handle.copyFileOut(sandboxPath, hostPath),
+                  catch: (error) =>
+                    new CopyError({
+                      message:
+                        error instanceof Error ? error.message : String(error),
+                    }),
+                }),
+            });
+
+            return makeEffect({
+              hostWorktreePath: sandboxBaseDir,
+              sandboxRepoPath: sandboxBaseDir,
+              applyToHost: () => Effect.void,
+              bindMountHandle: handle,
+            }).pipe(Effect.provide(sandboxLayer)) as Effect.Effect<
+              A,
+              E | DockerError,
+              Exclude<R, Sandbox>
+            >;
+          },
+          () =>
+            Effect.promise(async () => {
+              await execAsync(
+                `git worktree remove "${sandboxBaseDir}" --force`,
+                {
+                  cwd: hostDir,
+                },
+              ).catch(() => {});
+            }),
+        ).pipe(
+          Effect.map((value) => ({ value, preservedWorktreePath: undefined })),
+        ),
+    });
+
+    const result = await Effect.runPromise(
+      orchestrate({
+        provider: testProvider,
+        hostRepoDir: hostDir,
+        iterations: 2,
+        prompt: "keep working",
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            factoryLayer,
+            testDisplayLayer,
+            sessionPathsLayer({ hostProjectsDir, sandboxProjectsDir }),
+          ),
+        ),
+      ),
+    );
+
+    expect(result.iterations.map((iteration) => iteration.sessionId)).toEqual([
+      "carry-session-1",
+      "carry-session-2",
+    ]);
+    expect(seenResumeFlags).toEqual([undefined, "carry-session-1"]);
+    expect(seenTransferredSessionCwds).toEqual([sandboxBaseDir]);
   });
 
   it("populates usage on IterationResult when session has assistant usage", async () => {

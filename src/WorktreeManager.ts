@@ -1,6 +1,7 @@
 import { Effect, Option } from "effect";
 import { FileSystem } from "@effect/platform";
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { WorktreeError, WorktreeTimeoutError, withTimeout } from "./errors.js";
 
@@ -174,8 +175,13 @@ export const create = (
         existing.find((wt) => wt.branch === branch) ??
         existing.find((wt) => wt.path === worktreePath);
       if (collision) {
-        // Only reuse worktrees managed by sandcastle (under .sandcastle/worktrees/)
-        const isManagedWorktree = collision.path.startsWith(worktreesDir);
+        // Only reuse worktrees managed by sandcastle (under .sandcastle/worktrees/).
+        // Compare canonical paths so macOS /var ↔ /private/var aliases still match.
+        const canonicalCollisionPath = realpathSync.native(collision.path);
+        const canonicalWorktreesDir = realpathSync.native(worktreesDir);
+        const isManagedWorktree = canonicalCollisionPath.startsWith(
+          canonicalWorktreesDir,
+        );
         if (isManagedWorktree) {
           const dirty = yield* hasUncommittedChanges(collision.path);
           if (dirty) {
@@ -187,7 +193,7 @@ export const create = (
               `Reusing existing worktree at ${collision.path} (branch '${branch}')`,
             );
           }
-          return { path: collision.path, branch };
+          return { path: worktreePath, branch };
         }
         // Branch is checked out in the main working tree or external worktree
         yield* Effect.fail(
