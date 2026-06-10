@@ -1280,7 +1280,7 @@ describe("Orchestrator tool call display integration", () => {
 });
 
 describe("Orchestrator agent stream emitter", () => {
-  it("emits text and toolCall events with iteration index and timestamps", async () => {
+  it("emits provider-observable stream events with iteration index and timestamps", async () => {
     const hostDir = await mkdtemp(join(tmpdir(), "orch-stream-"));
     await initRepo(hostDir);
     await commitFile(hostDir, "hello.txt", "hello", "initial commit");
@@ -1300,6 +1300,11 @@ describe("Orchestrator agent stream emitter", () => {
           if (command.startsWith("claude ") && options?.onLine) {
             const onLine = options.onLine;
             const lines = [
+              JSON.stringify({
+                type: "system",
+                subtype: "init",
+                session_id: "session-123",
+              }),
               JSON.stringify({
                 type: "assistant",
                 message: {
@@ -1360,6 +1365,8 @@ describe("Orchestrator agent stream emitter", () => {
 
     const textEvents = events.filter((e) => e.type === "text");
     const toolCallEvents = events.filter((e) => e.type === "toolCall");
+    const resultEvents = events.filter((e) => e.type === "result");
+    const sessionEvents = events.filter((e) => e.type === "sessionId");
 
     expect(textEvents.length).toBeGreaterThan(0);
     expect(textEvents[0]!.message).toContain("Working now");
@@ -1374,6 +1381,22 @@ describe("Orchestrator agent stream emitter", () => {
       iteration: 1,
     });
     expect(toolCallEvents[0]!.timestamp).toBeInstanceOf(Date);
+
+    expect(resultEvents).toHaveLength(1);
+    expect(resultEvents[0]).toMatchObject({
+      type: "result",
+      result: "<promise>COMPLETE</promise>",
+      iteration: 1,
+    });
+    expect(resultEvents[0]!.timestamp).toBeInstanceOf(Date);
+
+    expect(sessionEvents).toHaveLength(1);
+    expect(sessionEvents[0]).toMatchObject({
+      type: "sessionId",
+      sessionId: "session-123",
+      iteration: 1,
+    });
+    expect(sessionEvents[0]!.timestamp).toBeInstanceOf(Date);
   });
 
   it("swallows errors thrown by the callback", async () => {
