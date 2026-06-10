@@ -82,9 +82,7 @@ describe("encodeProjectPath", () => {
   });
 
   it("strips multiple trailing backslashes", () => {
-    expect(encodeProjectPath("D:\\projekts\\app\\\\")).toBe(
-      "D-projekts-app",
-    );
+    expect(encodeProjectPath("D:\\projekts\\app\\\\")).toBe("D-projekts-app");
   });
 });
 
@@ -165,7 +163,7 @@ describe("transferSession", () => {
     expect(target.data.get("s1")).toBe("");
   });
 
-  it("only rewrites cwd fields that match source cwd exactly", async () => {
+  it("only rewrites cwd fields that match the source cwd", async () => {
     const jsonl = [
       JSON.stringify({ type: "a", cwd: "/sandbox/worktree" }),
       JSON.stringify({ type: "b", cwd: "/other/path" }),
@@ -180,6 +178,22 @@ describe("transferSession", () => {
     expect(JSON.parse(lines[0]!).cwd).toBe("/host/repo");
     // Non-matching cwd should remain unchanged
     expect(JSON.parse(lines[1]!).cwd).toBe("/other/path");
+  });
+
+  it("rewrites cwd fields when source and entry paths differ only by macOS /private alias", async () => {
+    const jsonl = JSON.stringify({
+      type: "system",
+      cwd: "/private/var/folders/test/worktree",
+    });
+
+    const source = createMemoryStore("/var/folders/test/worktree", {
+      s1: jsonl,
+    });
+    const target = createMemoryStore("/host/repo");
+
+    await transferSession(source, target, "s1");
+
+    expect(JSON.parse(target.data.get("s1")!).cwd).toBe("/host/repo");
   });
 
   it("throws when session ID does not exist in source", async () => {

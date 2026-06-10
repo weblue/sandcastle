@@ -8,6 +8,7 @@
  * the JSONL entries from source cwd to target cwd.
  */
 
+import { realpathSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
@@ -41,6 +42,37 @@ export const encodeProjectPath = (cwd: string): string => {
   const isRoot = cwd === "/" || /^[A-Za-z]:[\\/]?$/.test(cwd);
   const normalized = isRoot ? cwd : cwd.replace(/[\\/]+$/, "");
   return normalized.replace(/^([A-Za-z]):/, "$1").replace(/[\\/]/g, "-");
+};
+
+const normalizeComparableCwd = (cwd: string): string => {
+  const isRoot = cwd === "/" || /^[A-Za-z]:[\\/]?$/.test(cwd);
+  const normalized = isRoot ? cwd : cwd.replace(/[\\/]+$/, "");
+
+  if (
+    process.platform === "darwin" &&
+    (normalized === "/private" || normalized.startsWith("/private/"))
+  ) {
+    return normalized.slice("/private".length) || "/";
+  }
+
+  return normalized;
+};
+
+const cwdMatches = (entryCwd: string, sourceCwd: string): boolean => {
+  if (entryCwd === sourceCwd) return true;
+
+  const normalizedEntry = normalizeComparableCwd(entryCwd);
+  const normalizedSource = normalizeComparableCwd(sourceCwd);
+  if (normalizedEntry === normalizedSource) return true;
+
+  try {
+    return (
+      realpathSync.native(normalizedEntry) ===
+      realpathSync.native(normalizedSource)
+    );
+  } catch {
+    return false;
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -160,7 +192,7 @@ export const transferSession = async (
     .map((line) => {
       if (line === "") return line;
       const entry = JSON.parse(line) as Record<string, unknown>;
-      if (typeof entry.cwd === "string" && entry.cwd === from.cwd) {
+      if (typeof entry.cwd === "string" && cwdMatches(entry.cwd, from.cwd)) {
         entry.cwd = to.cwd;
       }
       return JSON.stringify(entry);

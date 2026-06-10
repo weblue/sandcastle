@@ -127,9 +127,7 @@ const invokeAgent = (
           errorDetail = resultText;
         }
         if (!errorDetail.trim()) {
-          const lines = execResult.stdout
-            .split("\n")
-            .filter((l) => l.trim());
+          const lines = execResult.stdout.split("\n").filter((l) => l.trim());
           errorDetail = lines.slice(-20).join("\n");
         }
         return yield* Effect.fail(
@@ -252,6 +250,7 @@ export const orchestrate = (
     let allStdout = "";
     let resolvedBranch = "";
     let iterationPreservedPath: string | undefined;
+    let resumeSessionId = options.resumeSession;
 
     // Helper: check abort signal and bail via defect so run() can
     // re-throw the signal's reason verbatim (no Sandcastle wrapping).
@@ -276,9 +275,9 @@ export const orchestrate = (
             },
             (ctx) =>
               Effect.gen(function* () {
-                // Resume session: transfer JSONL from host to sandbox before iteration 1
-                const iterationResumeSession =
-                  i === 1 ? options.resumeSession : undefined;
+                // Resume session: transfer JSONL from host to sandbox before each
+                // iteration when a resumable session has been captured.
+                const iterationResumeSession = resumeSessionId;
                 if (iterationResumeSession && bindMountHandle) {
                   yield* display.status(label("Resuming session"), "info");
                   const sbStore = sandboxSessionStore(
@@ -426,6 +425,13 @@ export const orchestrate = (
         sessionFilePath: lifecycleResult.result.sessionFilePath,
         usage: lifecycleResult.result.usage,
       });
+
+      if (
+        provider.captureSessions &&
+        lifecycleResult.result.sessionId !== undefined
+      ) {
+        resumeSessionId = lifecycleResult.result.sessionId;
+      }
 
       if (lifecycleResult.result.completionSignal !== undefined) {
         yield* display.status(
