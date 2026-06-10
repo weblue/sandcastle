@@ -762,6 +762,19 @@ After each Claude Code iteration, Sandcastle automatically captures the agent's 
 
 Session capture is enabled by default for `claudeCode()` and can be opted out via `captureSessions: false`. Non-Claude agent providers never attempt capture. Capture failure fails the run.
 
+If a run is cancelled after Claude Code has already emitted a session ID, Sandcastle preserves that partial iteration metadata on object-valued abort reasons. Read it with `getAbortMetadata(error)`:
+
+```typescript
+import { getAbortMetadata, run } from "@ai-hero/sandcastle";
+
+try {
+  await run({ /* ... */, signal });
+} catch (error) {
+  const metadata = getAbortMetadata(error);
+  console.log(metadata?.iterations.at(-1)?.sessionId);
+}
+```
+
 ### Session resume
 
 Pass `resumeSession` to `run()` to continue a prior Claude Code conversation inside a new sandbox:

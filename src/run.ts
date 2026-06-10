@@ -282,6 +282,8 @@ export interface RunOptions {
 }
 
 export type { IterationResult, IterationUsage } from "./Orchestrator.js";
+export { getAbortMetadata } from "./AbortMetadata.js";
+export type { RunAbortMetadata } from "./AbortMetadata.js";
 
 export interface RunResult {
   /** Per-iteration results (use `iterations.length` for the count). */

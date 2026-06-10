@@ -19,6 +19,7 @@ import {
   transferSession,
 } from "./SessionStore.js";
 import { SessionPaths } from "./SessionPaths.js";
+import { attachAbortMetadata } from "./AbortMetadata.js";
 
 export type { ParsedStreamEvent, IterationUsage } from "./AgentProvider.js";
 
@@ -36,6 +37,7 @@ const invokeAgent = (
   idleWarningIntervalMs: number = IDLE_WARNING_INTERVAL_MS,
   resumeSession?: string,
   signal?: AbortSignal,
+  onSessionId?: (sessionId: string) => void,
 ): Effect.Effect<{ result: string; sessionId?: string }, SandboxError> =>
   Effect.gen(function* () {
     let resultText = "";
@@ -112,6 +114,7 @@ const invokeAgent = (
               onToolCall(parsed.name, parsed.args);
             } else if (parsed.type === "session_id") {
               sessionId = parsed.sessionId;
+              onSessionId?.(parsed.sessionId);
             }
           }
         },
@@ -172,6 +175,13 @@ const invokeAgent = (
 
 const DEFAULT_COMPLETION_SIGNAL = "<promise>COMPLETE</promise>";
 const DEFAULT_IDLE_TIMEOUT_SECONDS = 10 * 60; // 600 seconds
+
+const enrichAbortReason = (
+  reason: unknown,
+  iterations: IterationResult[],
+): void => {
+  attachAbortMetadata(reason, { iterations });
+};
 
 export interface OrchestrateOptions {
   readonly hostRepoDir: string;
@@ -309,6 +319,61 @@ export const orchestrate = (
 
                 yield* display.status(label("Agent started"), "success");
 
+                const captureSession = (
+                  sessionId: string,
+                  bestEffort: boolean,
+                ): Effect.Effect<
+                  {
+                    sessionFilePath: string | undefined;
+                    usage: IterationUsage | undefined;
+                  },
+                  SessionCaptureError
+                > =>
+                  Effect.gen(function* () {
+                    let sessionFilePath: string | undefined;
+                    let usage: IterationUsage | undefined;
+
+                    if (!provider.captureSessions || !bindMountHandle) {
+                      return { sessionFilePath, usage };
+                    }
+
+                    if (!bestEffort) {
+                      yield* display.status(label("Capturing session"), "info");
+                    }
+
+                    const sbStore = sandboxSessionStore(
+                      ctx.sandboxRepoDir,
+                      bindMountHandle,
+                      sandboxProjectsDir,
+                    );
+                    const hStore = hostSessionStore(
+                      hostRepoDir,
+                      hostProjectsDir,
+                    );
+                    yield* Effect.tryPromise({
+                      try: () => transferSession(sbStore, hStore, sessionId),
+                      catch: (e) =>
+                        new SessionCaptureError({
+                          message: `Session capture failed: ${e instanceof Error ? e.message : String(e)}`,
+                          sessionId,
+                        }),
+                    });
+                    sessionFilePath = hStore.sessionFilePath(sessionId);
+
+                    if (provider.parseSessionUsage) {
+                      const content = yield* Effect.promise(() =>
+                        hStore
+                          .readSession(sessionId)
+                          .catch(() => undefined as string | undefined),
+                      );
+                      if (content) {
+                        usage = provider.parseSessionUsage(content);
+                      }
+                    }
+
+                    return { sessionFilePath, usage };
+                  });
+
                 // Invoke the agent — buffer text deltas so Pi's single-token
                 // chunks are displayed as readable multi-word lines.
                 const textBuffer = new TextDeltaBuffer((chunk) => {
@@ -322,6 +387,7 @@ export const orchestrate = (
                     }),
                   );
                 });
+                let observedSessionId: string | undefined;
                 const onText = (text: string) => {
                   textBuffer.write(text);
                 };
@@ -345,70 +411,79 @@ export const orchestrate = (
                       : `Agent idle for ${minutes} minutes`;
                   Effect.runPromise(display.status(label(msg), "warn"));
                 };
-                const { result: agentOutput, sessionId } = yield* invokeAgent(
-                  ctx.sandbox,
-                  ctx.sandboxRepoDir,
-                  fullPrompt,
-                  provider,
-                  idleTimeoutMs,
-                  onText,
-                  onToolCall,
-                  onIdleWarning,
-                  options._idleWarningIntervalMs,
-                  iterationResumeSession,
-                  options.signal,
-                );
 
-                // Flush any remaining buffered text deltas
-                textBuffer.dispose();
-
-                yield* display.status(label("Agent stopped"), "info");
-
-                // Capture session while sandbox is still alive
-                let sessionFilePath: string | undefined;
-                let usage: IterationUsage | undefined;
-                if (provider.captureSessions && sessionId && bindMountHandle) {
-                  yield* display.status(label("Capturing session"), "info");
-                  const sbStore = sandboxSessionStore(
+                const invokeAndCapture = Effect.gen(function* () {
+                  const { result: agentOutput, sessionId } = yield* invokeAgent(
+                    ctx.sandbox,
                     ctx.sandboxRepoDir,
-                    bindMountHandle,
-                    sandboxProjectsDir,
+                    fullPrompt,
+                    provider,
+                    idleTimeoutMs,
+                    onText,
+                    onToolCall,
+                    onIdleWarning,
+                    options._idleWarningIntervalMs,
+                    iterationResumeSession,
+                    options.signal,
+                    (sessionId) => {
+                      observedSessionId = sessionId;
+                    },
                   );
-                  const hStore = hostSessionStore(hostRepoDir, hostProjectsDir);
-                  yield* Effect.tryPromise({
-                    try: () => transferSession(sbStore, hStore, sessionId),
-                    catch: (e) =>
-                      new SessionCaptureError({
-                        message: `Session capture failed: ${e instanceof Error ? e.message : String(e)}`,
-                        sessionId,
-                      }),
-                  });
-                  sessionFilePath = hStore.sessionFilePath(sessionId);
 
-                  // Parse token usage from the captured session JSONL
-                  if (provider.parseSessionUsage) {
-                    const content = yield* Effect.promise(() =>
-                      hStore
-                        .readSession(sessionId)
-                        .catch(() => undefined as string | undefined),
-                    );
-                    if (content) {
-                      usage = provider.parseSessionUsage(content);
-                    }
-                  }
-                }
+                  // Flush any remaining buffered text deltas
+                  textBuffer.dispose();
 
-                // Check completion signal
-                const matchedSignal = completionSignals.find((sig) =>
-                  agentOutput.includes(sig),
+                  yield* display.status(label("Agent stopped"), "info");
+
+                  const { sessionFilePath, usage } = sessionId
+                    ? yield* captureSession(sessionId, false)
+                    : { sessionFilePath: undefined, usage: undefined };
+
+                  // Check completion signal
+                  const matchedSignal = completionSignals.find((sig) =>
+                    agentOutput.includes(sig),
+                  );
+                  return {
+                    completionSignal: matchedSignal,
+                    stdout: agentOutput,
+                    sessionId,
+                    sessionFilePath,
+                    usage,
+                  } as const;
+                }).pipe(
+                  Effect.catchAllCause((cause) =>
+                    Effect.gen(function* () {
+                      textBuffer.dispose();
+                      if (options.signal?.aborted) {
+                        const partialSessionId = observedSessionId;
+                        const partialCapture = partialSessionId
+                          ? yield* captureSession(partialSessionId, true).pipe(
+                              Effect.catchAll(() =>
+                                Effect.succeed({
+                                  sessionFilePath: undefined,
+                                  usage: undefined,
+                                }),
+                              ),
+                            )
+                          : {
+                              sessionFilePath: undefined,
+                              usage: undefined,
+                            };
+                        enrichAbortReason(options.signal.reason, [
+                          ...allIterations,
+                          {
+                            sessionId: partialSessionId,
+                            sessionFilePath: partialCapture.sessionFilePath,
+                            usage: partialCapture.usage,
+                          },
+                        ]);
+                      }
+                      return yield* Effect.failCause(cause);
+                    }),
+                  ),
                 );
-                return {
-                  completionSignal: matchedSignal,
-                  stdout: agentOutput,
-                  sessionId,
-                  sessionFilePath,
-                  usage,
-                } as const;
+
+                return yield* invokeAndCapture;
               }),
           ),
       );
