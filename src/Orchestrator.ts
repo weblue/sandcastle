@@ -32,6 +32,8 @@ const invokeAgent = (
   idleTimeoutMs: number,
   onText: (text: string) => void,
   onToolCall: (name: string, formattedArgs: string) => void,
+  onResult: (result: string) => void,
+  onSessionId: (sessionId: string) => void,
   onIdleWarning: (minutes: number) => void,
   idleWarningIntervalMs: number = IDLE_WARNING_INTERVAL_MS,
   resumeSession?: string,
@@ -108,10 +110,12 @@ const invokeAgent = (
               onText(parsed.text);
             } else if (parsed.type === "result") {
               resultText = parsed.result;
+              onResult(parsed.result);
             } else if (parsed.type === "tool_call") {
               onToolCall(parsed.name, parsed.args);
             } else if (parsed.type === "session_id") {
               sessionId = parsed.sessionId;
+              onSessionId(parsed.sessionId);
             }
           }
         },
@@ -338,6 +342,27 @@ export const orchestrate = (
                     }),
                   );
                 };
+                const onResult = (result: string) => {
+                  textBuffer.flush();
+                  Effect.runPromise(
+                    streamEmitter.emit({
+                      type: "result",
+                      result,
+                      iteration: i,
+                      timestamp: new Date(),
+                    }),
+                  );
+                };
+                const onSessionId = (sessionId: string) => {
+                  Effect.runPromise(
+                    streamEmitter.emit({
+                      type: "sessionId",
+                      sessionId,
+                      iteration: i,
+                      timestamp: new Date(),
+                    }),
+                  );
+                };
                 const onIdleWarning = (minutes: number) => {
                   const msg =
                     minutes === 1
@@ -353,6 +378,8 @@ export const orchestrate = (
                   idleTimeoutMs,
                   onText,
                   onToolCall,
+                  onResult,
+                  onSessionId,
                   onIdleWarning,
                   options._idleWarningIntervalMs,
                   iterationResumeSession,
