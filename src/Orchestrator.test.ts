@@ -17,6 +17,7 @@ import { describe, expect, it } from "vitest";
 import { Display, type DisplayEntry, SilentDisplay } from "./Display.js";
 import { makeLocalSandboxLayer } from "./testSandbox.js";
 import { orchestrate } from "./Orchestrator.js";
+import { getAbortMetadata } from "./AbortMetadata.js";
 import { substitutePromptArgs } from "./PromptArgumentSubstitution.js";
 import {
   claudeCode,
@@ -215,6 +216,127 @@ const makeMockAgentLayer = (
         real.copyFileOut(sandboxPath, hostPath),
       ).pipe(Effect.provide(fsLayer)),
   });
+};
+
+/**
+ * Create a test factory that provides a bindMountHandle with copyFileIn/copyFileOut
+ * backed by the filesystem. This allows session capture to work through the
+ * sandboxSessionStore → transferSession → hostSessionStore path.
+ */
+const makeSessionCaptureFactory = (
+  hostRepoDir: string,
+  mockAgentBehavior: (sandboxRepoDir: string) => Promise<string>,
+  sessionId: string,
+  options?: {
+    readonly emitInitBeforeBehavior?: boolean;
+  },
+): { factoryLayer: Layer.Layer<SandboxFactory> } => {
+  const sandboxBaseDir = join(tmpdir(), `orch-session-${randomUUID()}`);
+  let branchCounter = 0;
+
+  const factoryLayer = Layer.succeed(SandboxFactory, {
+    withSandbox: <A, E, R>(
+      makeEffect: (
+        info: import("./SandboxFactory.js").SandboxInfo,
+      ) => Effect.Effect<A, E, R | Sandbox>,
+    ): Effect.Effect<
+      import("./SandboxFactory.js").WithSandboxResult<A>,
+      E | DockerError,
+      Exclude<R, Sandbox>
+    > =>
+      Effect.acquireUseRelease(
+        Effect.promise(async () => {
+          await rm(sandboxBaseDir, { recursive: true, force: true });
+          const branchName = `sandcastle/test-${++branchCounter}`;
+          await execAsync(
+            `git worktree add -b "${branchName}" "${sandboxBaseDir}" HEAD`,
+            { cwd: hostRepoDir },
+          );
+          return branchName;
+        }),
+        (_branchName) => {
+          const handle: BindMountSandboxHandle = {
+            worktreePath: sandboxBaseDir,
+            exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+            copyFileIn: async (hostPath, sandboxPath) => {
+              await mkdir(join(sandboxPath, ".."), { recursive: true });
+              await copyFile(hostPath, sandboxPath);
+            },
+            copyFileOut: async (sandboxPath, hostPath) => {
+              await mkdir(join(hostPath, ".."), { recursive: true });
+              await copyFile(sandboxPath, hostPath);
+            },
+            close: async () => {},
+          };
+
+          const fsLayer = makeLocalSandboxLayer(sandboxBaseDir);
+          const sandboxLayer = Layer.succeed(Sandbox, {
+            exec: (command, execOptions) => {
+              if (command.startsWith("claude ") && execOptions?.onLine) {
+                const onLine = execOptions.onLine;
+                return Effect.gen(function* () {
+                  const cwd = execOptions?.cwd ?? sandboxBaseDir;
+                  if (options?.emitInitBeforeBehavior) {
+                    onLine(
+                      JSON.stringify({
+                        type: "system",
+                        subtype: "init",
+                        session_id: sessionId,
+                      }),
+                    );
+                  }
+                  const output = yield* Effect.promise(() =>
+                    mockAgentBehavior(cwd),
+                  );
+                  const streamOutput = options?.emitInitBeforeBehavior
+                    ? toStreamJson(output)
+                    : toStreamJson(output, sessionId);
+                  for (const line of streamOutput.split("\n")) {
+                    onLine(line);
+                  }
+                  return { stdout: streamOutput, stderr: "", exitCode: 0 };
+                });
+              }
+              return Effect.flatMap(Sandbox, (real) =>
+                real.exec(command, execOptions),
+              ).pipe(Effect.provide(fsLayer));
+            },
+            copyIn: (hostPath, sandboxPath) =>
+              Effect.flatMap(Sandbox, (real) =>
+                real.copyIn(hostPath, sandboxPath),
+              ).pipe(Effect.provide(fsLayer)),
+            copyFileOut: (sandboxPath, hostPath) =>
+              Effect.flatMap(Sandbox, (real) =>
+                real.copyFileOut(sandboxPath, hostPath),
+              ).pipe(Effect.provide(fsLayer)),
+          });
+
+          return makeEffect({
+            hostWorktreePath: sandboxBaseDir,
+            sandboxRepoPath: sandboxBaseDir,
+            applyToHost: () => Effect.void,
+            bindMountHandle: handle,
+          }).pipe(Effect.provide(sandboxLayer)) as Effect.Effect<
+            A,
+            E | DockerError,
+            Exclude<R, Sandbox>
+          >;
+        },
+        (_branchName) =>
+          Effect.promise(async () => {
+            try {
+              await execAsync(
+                `git worktree remove "${sandboxBaseDir}" --force`,
+                { cwd: hostRepoDir },
+              ).catch(() => {});
+            } catch {}
+          }),
+      ).pipe(
+        Effect.map((value) => ({ value, preservedWorktreePath: undefined })),
+      ),
+  });
+
+  return { factoryLayer };
 };
 
 describe("Orchestrator", () => {
@@ -3231,115 +3353,6 @@ describe("Orchestrator with codex provider", () => {
 });
 
 describe("Session capture integration", () => {
-  /**
-   * Create a test factory that provides a bindMountHandle with copyFileIn/copyFileOut
-   * backed by the filesystem. This allows session capture to work through the
-   * sandboxSessionStore → transferSession → hostSessionStore path.
-   */
-  const makeSessionCaptureFactory = (
-    hostRepoDir: string,
-    mockAgentBehavior: (sandboxRepoDir: string) => Promise<string>,
-    sessionId: string,
-  ): { factoryLayer: Layer.Layer<SandboxFactory> } => {
-    const sandboxBaseDir = join(tmpdir(), `orch-session-${randomUUID()}`);
-    let branchCounter = 0;
-
-    const factoryLayer = Layer.succeed(SandboxFactory, {
-      withSandbox: <A, E, R>(
-        makeEffect: (
-          info: import("./SandboxFactory.js").SandboxInfo,
-        ) => Effect.Effect<A, E, R | Sandbox>,
-      ): Effect.Effect<
-        import("./SandboxFactory.js").WithSandboxResult<A>,
-        E | DockerError,
-        Exclude<R, Sandbox>
-      > =>
-        Effect.acquireUseRelease(
-          Effect.promise(async () => {
-            await rm(sandboxBaseDir, { recursive: true, force: true });
-            const branchName = `sandcastle/test-${++branchCounter}`;
-            await execAsync(
-              `git worktree add -b "${branchName}" "${sandboxBaseDir}" HEAD`,
-              { cwd: hostRepoDir },
-            );
-            return branchName;
-          }),
-          (_branchName) => {
-            // Create a bind-mount handle backed by filesystem copy
-            const handle: BindMountSandboxHandle = {
-              worktreePath: sandboxBaseDir,
-              exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
-              copyFileIn: async (hostPath, sandboxPath) => {
-                await mkdir(join(sandboxPath, ".."), { recursive: true });
-                await copyFile(hostPath, sandboxPath);
-              },
-              copyFileOut: async (sandboxPath, hostPath) => {
-                await mkdir(join(hostPath, ".."), { recursive: true });
-                await copyFile(sandboxPath, hostPath);
-              },
-              close: async () => {},
-            };
-
-            // Build a sandbox layer that intercepts claude commands
-            const fsLayer = makeLocalSandboxLayer(sandboxBaseDir);
-            const sandboxLayer = Layer.succeed(Sandbox, {
-              exec: (command, options) => {
-                if (command.startsWith("claude ") && options?.onLine) {
-                  const onLine = options.onLine;
-                  return Effect.gen(function* () {
-                    const cwd = options?.cwd ?? sandboxBaseDir;
-                    const output = yield* Effect.promise(() =>
-                      mockAgentBehavior(cwd),
-                    );
-                    const streamOutput = toStreamJson(output, sessionId);
-                    for (const line of streamOutput.split("\n")) {
-                      onLine(line);
-                    }
-                    return { stdout: streamOutput, stderr: "", exitCode: 0 };
-                  });
-                }
-                return Effect.flatMap(Sandbox, (real) =>
-                  real.exec(command, options),
-                ).pipe(Effect.provide(fsLayer));
-              },
-              copyIn: (hostPath, sandboxPath) =>
-                Effect.flatMap(Sandbox, (real) =>
-                  real.copyIn(hostPath, sandboxPath),
-                ).pipe(Effect.provide(fsLayer)),
-              copyFileOut: (sandboxPath, hostPath) =>
-                Effect.flatMap(Sandbox, (real) =>
-                  real.copyFileOut(sandboxPath, hostPath),
-                ).pipe(Effect.provide(fsLayer)),
-            });
-
-            return makeEffect({
-              hostWorktreePath: sandboxBaseDir,
-              sandboxRepoPath: sandboxBaseDir,
-              applyToHost: () => Effect.void,
-              bindMountHandle: handle,
-            }).pipe(Effect.provide(sandboxLayer)) as Effect.Effect<
-              A,
-              E | DockerError,
-              Exclude<R, Sandbox>
-            >;
-          },
-          (_branchName) =>
-            Effect.promise(async () => {
-              try {
-                await execAsync(
-                  `git worktree remove "${sandboxBaseDir}" --force`,
-                  { cwd: hostRepoDir },
-                ).catch(() => {});
-              } catch {}
-            }),
-        ).pipe(
-          Effect.map((value) => ({ value, preservedWorktreePath: undefined })),
-        ),
-    });
-
-    return { factoryLayer };
-  };
-
   it("captures session JSONL to host and populates sessionFilePath", async () => {
     const hostDir = await mkdtemp(join(tmpdir(), "orch-capture-host-"));
     const hostProjectsDir = await mkdtemp(
@@ -3908,6 +3921,77 @@ describe("Orchestrator signal (AbortSignal)", () => {
         }).pipe(Effect.provide(Layer.merge(factoryLayer, testDisplayLayer))),
       ),
     ).rejects.toThrow("cancelled mid-iteration");
+  });
+
+  it("preserves partial session metadata when aborted after the session ID is observed", async () => {
+    const hostDir = await mkdtemp(join(tmpdir(), "orch-abort-session-host-"));
+    const hostProjectsDir = await mkdtemp(
+      join(tmpdir(), "orch-abort-session-projects-"),
+    );
+    const sandboxProjectsDir = await mkdtemp(
+      join(tmpdir(), "orch-abort-session-sb-projects-"),
+    );
+    const mockSessionId = "abort-session-123";
+
+    await initRepo(hostDir);
+    await commitFile(hostDir, "hello.txt", "hello", "initial commit");
+
+    const reason = new DOMException("cancelled mid-iteration", "AbortError");
+    const ac = new AbortController();
+
+    const { factoryLayer } = makeSessionCaptureFactory(
+      hostDir,
+      async (repoDir) => {
+        const encoded = encodeProjectPath(repoDir);
+        const sessionsDir = join(sandboxProjectsDir, encoded);
+        await mkdir(sessionsDir, { recursive: true });
+        await writeFile(
+          join(sessionsDir, `${mockSessionId}.jsonl`),
+          [
+            JSON.stringify({ type: "system", cwd: repoDir }),
+            JSON.stringify({ type: "message", cwd: repoDir, text: "hello" }),
+          ].join("\n"),
+        );
+        ac.abort(reason);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return "Done.";
+      },
+      mockSessionId,
+      { emitInitBeforeBehavior: true },
+    );
+
+    await expect(
+      Effect.runPromise(
+        orchestrate({
+          provider: testProvider,
+          hostRepoDir: hostDir,
+          iterations: 1,
+          prompt: "do some work",
+          signal: ac.signal,
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              factoryLayer,
+              testDisplayLayer,
+              sessionPathsLayer({ hostProjectsDir, sandboxProjectsDir }),
+            ),
+          ),
+        ),
+      ),
+    ).rejects.toThrow("cancelled mid-iteration");
+
+    expect(ac.signal.reason).toBe(reason);
+    const metadata = getAbortMetadata(reason);
+    expect(metadata?.iterations).toHaveLength(1);
+    expect(metadata?.iterations[0]!.sessionId).toBe(mockSessionId);
+    expect(metadata?.iterations[0]!.sessionFilePath).toBeDefined();
+
+    const capturedPath = metadata?.iterations[0]!.sessionFilePath!;
+    const capturedContent = await readFile(capturedPath, "utf-8");
+    const firstEntry = JSON.parse(capturedContent.split("\n")[0]!) as {
+      cwd: string;
+    };
+    expect(firstEntry.cwd).toBe(hostDir);
   });
 
   it("aborts between iterations and does not start the next one", async () => {
